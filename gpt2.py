@@ -1,0 +1,502 @@
+from transformers import GPT2LMHeadModel
+from dataclasses import dataclass
+import torch.nn.functional as F
+from torch import nn
+import torch
+import tiktoken 
+import time
+import inspect
+import numpy as np
+from hella_swag import render_example, iterate_examples
+import math
+import os
+import torch.distributed as dist
+from torch.distributed import init_process_group,destroy_process_group
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.distributed import ReduceOp
+"---------------- imports section -----------------"
+
+
+model_hf = GPT2LMHeadModel.from_pretrained('gpt2')
+
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+enc = tiktoken.get_encoding('gpt2')
+
+torch.set_float32_matmul_precision('high')
+
+@dataclass
+class GPTConfig:
+    block_size: int = 1024 
+    vocab_size: int = 50257
+    n_layer: int = 12
+    n_head: int = 12 
+    n_embd: int = 768
+
+def load_tokens(file):
+    npt = np.load(file)
+    ptt = torch.tensor(npt,dtype=torch.long)
+    return ptt
+
+
+class DataLoaderLite:
+    def __init__(self,B,T,local_rank,num_processes,split):
+        self.B = B
+        self.T = T 
+        self.local_rank = local_rank
+        self.num_processes = num_processes
+        assert split in {'train','val'}
+
+        data_root = 'edu_fineweb10B'
+        shards = os.listdir(data_root)
+        shards = [s for s in shards if split in s]
+        shards = sorted(shards)
+        shards = [os.path.join(data_root,s) for s in shards]
+        self.shards = shards
+
+        assert len(self.shards) > 0 , f'no shards for split {split}'
+
+        if master_process:
+            print(f"Found {len(self.shards)} for the split {split}")
+        
+        self.reset()
+    
+    def reset(self):
+        self.current_shard = 0
+        self.tokens = load_tokens(self.shards[self.current_shard])
+        self.current_position = self.B * self.T * self.local_rank
+    
+    def next_batch(self):
+        B, T = self.B, self.T 
+        buf = self.tokens[self.current_position : self.current_position+(B*T+1)]
+        x = (buf[:-1]).view(B,T)
+        y = (buf[1:]).view(B,T)
+        self.current_position += B*T*self.num_processes
+        if self.current_position + (B * T * self.num_processes + 1) > len(self.tokens):
+            self.current_shard = (self.current_shard + 1)%len(self.shards)
+            self.tokens = load_tokens(self.shards[self.current_shard])
+            self.current_position = self.B * self.T * self.local_rank
+        return x,y
+
+
+
+class CasualSelfAttention(nn.Module):
+    def __init__(self,config):
+        super().__init__()
+        self.c_attn = nn.Linear(config.n_embd,3*config.n_embd)
+        self.c_proj = nn.Linear(config.n_embd,config.n_embd)
+        self.n_head = config.n_head
+        self.n_embd = config.n_embd
+        self.register_buffer("bias",torch.tril(torch.ones(config.block_size,config.block_size)))
+        self.c_proj.RESIDUAL_INIT = True
+    
+    def forward(self,x):
+        B,T,C = x.shape
+
+        qkv = self.c_attn(x)
+        q,k,v = qkv.split(self.n_embd,dim=2)
+        Q = q.view(B,T,self.n_head,C//self.n_head).transpose(1,2) # B nh T hs
+        K = k.view(B,T,self.n_head,C//self.n_head).transpose(1,2) # B nh T hs
+        V = v.view(B,T,self.n_head,C//self.n_head).transpose(1,2) # B nh T hs
+        # wei = Q @ torch.transpose(K,-2,-1) # B nh T T 
+        # head_dim = (C//self.n_head)
+        # wei = wei/head_dim**0.5 # B nh T T 
+        # wei = wei.masked_fill(self.bias[:T,:T]==0,float('-inf')) # B nh T T 
+        # wei = F.softmax(wei,dim=-1) # B nh T T 
+        # wei = wei @ V # B nh T hs
+        wei = F.scaled_dot_product_attention(Q,K,V,is_causal=True)
+        wei = wei.transpose(1,2).contiguous() # B T nh hs
+        wei = wei.view(B,T,C)
+        return self.c_proj(wei)
+
+class FeedForwardLayer(nn.Module):
+    def __init__(self,config):
+        super().__init__()
+        self.c_fc = nn.Linear(config.n_embd,4*config.n_embd)
+        self.gelu = nn.GELU(approximate='tanh')
+        self.c_proj = nn.Linear(4*config.n_embd,config.n_embd)
+        self.c_proj.RESIDUAL_INIT = True
+    def forward(self,x):
+        x = self.c_fc(x)
+        x = self.gelu(x)
+        x = self.c_proj(x)
+        return x
+
+class Block(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.ln_1 = nn.LayerNorm(config.n_embd)
+        self.attn = CasualSelfAttention(config)
+        self.ln_2 = nn.LayerNorm(config.n_embd)
+        self.mlp = FeedForwardLayer(config)
+
+    def forward(self, x):
+        x = x + self.attn(self.ln_1(x))
+        x = x + self.mlp(self.ln_2(x))
+        return x
+
+class GPT(nn.Module):
+    def __init__(self,config):
+        super().__init__()
+
+        self.transformer = nn.ModuleDict(dict(
+            wte=nn.Embedding(config.vocab_size,config.n_embd),
+            wpe=nn.Embedding(config.block_size,config.n_embd),
+            h=nn.Sequential(*[Block(config) for _ in range(config.n_layer)]),
+            ln_f=nn.LayerNorm(config.n_embd)
+        ))
+        self.lm_head = nn.Linear(config.n_embd,config.vocab_size,bias=False)
+        self.config = config
+        self.transformer.wte.weight = self.lm_head.weight
+
+        self.apply(self.__init_weights)
+
+    def __init_weights(self,module):
+        if isinstance(module,nn.Linear):
+            std = 0.02
+            if hasattr(module,'RESIDUAL_INIT'):
+                std *= 1/(2*self.config.n_layer)**0.5
+            torch.nn.init.normal_(module.weight,mean=0.0,std=std)
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        if isinstance(module,nn.Embedding):
+            torch.nn.init.normal_(module.weight,mean=0.0,std=0.02)
+    
+    def forward(self, x, y=None):
+        B, T = x.shape
+        pos = torch.arange(0, T, device=x.device)
+        tok_emb = self.transformer.wte(x)
+        pos_emb = self.transformer.wpe(pos)
+        x = tok_emb + pos_emb
+        x = self.transformer.h(x)
+        x = self.transformer.ln_f(x)
+        logits = self.lm_head(x)
+        if y is None:
+            return logits, None
+        else:
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1))
+            return logits, loss
+
+    @classmethod
+    def from_pretrained(cls,model_type):
+        print(f"Loading weights from pretrained GPT : {model_type}")
+
+        config_args = {
+            'gpt2': dict(n_layer=12,n_head=12,n_embd=768),
+            'gpt2-medium': dict(n_layer=24,n_head=16,n_embd=1024),
+            'gpt2-large': dict(n_layer=36,n_head=20,n_embd=1280),
+            'gpt2-xl': dict(n_layer=48,n_head=25,n_embd=1600)
+        }[model_type]
+
+        config_args['vocab_size'] = 50257
+        config_args['block_size'] = 1024
+
+        config = GPTConfig(**config_args)
+        model = GPT(config)
+        sd = model.state_dict()
+
+        model_hf = GPT2LMHeadModel.from_pretrained(model_type)
+        sd_hf = model_hf.state_dict()
+
+        sd_keys_hf = sd_hf.keys()
+        sd_keys_hf = [k for k in sd_keys_hf if not k.endswith('attn.masked_bias')]
+        sd_keys_hf = [k for k in sd_keys_hf if not k.endswith('.attn.bias')]
+        transposed = ['attn.c_attn.weight', 'attn.c_proj.weight', 'mlp.c_fc.weight', 'mlp.c_proj.weight']
+
+        for key in sd_keys_hf:
+            if any(key.endswith(w) for w in transposed):
+
+                assert sd_hf[key].shape[::-1] == sd[key].shape
+                with torch.no_grad():
+                    sd[key].copy_(sd_hf[key].t())
+            
+            else:
+                assert sd_hf[key].shape == sd[key].shape
+                with torch.no_grad():
+                    sd[key].copy_(sd_hf[key])
+        print(f"Weights loaded from model : {model_type}")
+        return model
+
+    def configure_optimizers(self,weight_decay,learning_rate,device):
+        param_dict = {pn:p for pn,p in self.named_parameters()}
+        param_dict = {pn:p for pn,p in param_dict.items() if p.requires_grad}
+
+        decay_params = [p for pn,p in param_dict.items() if p.dim()>=2]
+        non_decay_params = [p for pn,p in param_dict.items() if p.dim()<2]
+        param_groups = [
+            {'params':decay_params,'weight_decay': weight_decay},
+            {'params':non_decay_params,'weight_decay':0}
+        ]
+        num_decay_params = sum([p.numel() for p in decay_params])
+        num_no_decay_params = sum([p.numel() for p in non_decay_params])
+        if master_process:
+            print(f"Number of decay parameters : {num_decay_params}")
+            print(f"Number of non decay parameters : {num_no_decay_params}")
+
+        fused_available = "fused" in inspect.signature(torch.optim.AdamW).parameters
+        fused = fused_available and "cuda" in device
+        return torch.optim.AdamW(param_groups,lr=learning_rate,betas=(0.9,0.95),eps=1e-8,fused=fused)
+
+class model_pipeline(nn.Module):
+    def __init__(self,model,config,encoding='cl100k_base'):
+        super().__init__()
+        self.model = model
+        self.enc = tiktoken.get_encoding(encoding)
+        self.config = config
+
+    @torch.no_grad()
+    def forward(self,input_text,max_length=10,num_return_sequences = 1):
+        tokens = self.enc.encode(input_text)
+        sequences = []
+        for _ in range(num_return_sequences):
+            idx = torch.Tensor(tokens,).unsqueeze(0).long()
+            for _ in range(max_length):
+                if idx.shape[1] > self.config.block_size:
+                    logits,loss = self.model(idx[:,-self.config.block_size:])
+                else:
+                    logits,loss = self.model(idx)
+                logits = F.softmax(logits[:,-1,:],dim=-1)
+                topk_probs,topk_indices = torch.topk(logits,50,dim=-1)
+                ix = torch.multinomial(topk_probs,num_samples=1)
+                xcol = torch.gather(topk_indices,-1,ix)
+                idx = torch.cat((idx,xcol),dim=1)
+            sequences.append(self.enc.decode(idx[0].tolist()))
+        return sequences
+
+def get_most_likely_row(tokens, mask, logits):
+    # evaluate the autoregressive loss at all positions
+    shift_logits = (logits[..., :-1, :]).contiguous()
+    shift_tokens = (tokens[..., 1:]).contiguous()
+    flat_shift_logits = shift_logits.view(-1, shift_logits.size(-1))
+    flat_shift_tokens = shift_tokens.view(-1)
+    shift_losses = F.cross_entropy(flat_shift_logits, flat_shift_tokens, reduction='none')
+    shift_losses = shift_losses.view(tokens.size(0), -1)
+    # now get the average loss just for the completion region (where mask == 1), in each row
+    shift_mask = (mask[..., 1:]).contiguous() # we must shift mask, so we start at the last prompt token
+    masked_shift_losses = shift_losses * shift_mask
+    # sum and divide by the number of 1s in the mask
+    sum_loss = masked_shift_losses.sum(dim=1)
+    avg_loss = sum_loss / shift_mask.sum(dim=1)
+    # now we have a loss for each of the 4 completions
+    # the one with the lowest loss should be the most likely
+    pred_norm = avg_loss.argmin().item()
+    return pred_norm
+
+# Start of the actual code
+
+max_lr = 6e-4
+min_lr = max_lr*0.1
+warmup_steps = 715
+max_steps = 19073
+
+def get_lr(step):
+    lr = 0
+    if step < warmup_steps:
+        lr = max_lr*(step+1)/warmup_steps
+    elif step > max_steps:
+        lr = min_lr
+    else:
+        step_ratio = (step-warmup_steps)/(max_steps-warmup_steps)
+        lr = 0.5*(1+math.cos(math.pi*step_ratio))*(max_lr - min_lr) + min_lr
+    return lr
+
+
+
+
+
+ddp = True if os.environ.get('RANK',-1) != -1 else False
+
+if ddp:
+    init_process_group('nccl')
+    ddp_rank = int(os.environ.get('RANK'))
+    ddp_local_rank = int(os.environ.get('LOCAL_RANK'))
+    ddp_world_size = int(os.environ.get('WORLD_SIZE'))
+    device = f'cuda:{ddp_local_rank}'
+    master_process = ddp_local_rank == 0 
+else:
+    ddp_rank = 0
+    ddp_local_rank = 0
+    ddp_world_size = 1
+    master_process = True
+    device = 'cpu'
+    if torch.cuda.is_available():
+        device = 'cuda'
+    elif hasattr(torch.backends,"mps") and torch.backends.mps.is_available():
+        device = 'mps'
+
+device_type = "cuda" if device.startswith("cuda") else "cpu"
+
+torch.manual_seed(1337)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed(1337)
+
+B = 16
+T = 1024
+total_batch_size = 524288
+assert total_batch_size % ( B * T * ddp_world_size) == 0, "make sure total batch size is divisible by B * T * ddp_world_size"
+grad_accum_steps = total_batch_size//(B*T*ddp_world_size)
+loader = DataLoaderLite(B=B,T=T,local_rank=ddp_local_rank,num_processes=ddp_world_size,split="train")
+val_loader = DataLoaderLite(B=B,T=T,local_rank=ddp_local_rank,num_processes=ddp_world_size,split="val")
+
+model = GPT(GPTConfig(vocab_size=50304))
+model.to(device)
+use_compile = False
+if use_compile:
+    model = torch.compile(model)
+if ddp:
+    model = DDP(model, device_ids=[ddp_local_rank])
+raw_model = model.module if ddp else model # always contains the "raw" unwrapped model
+
+# optimizer = torch.optim.AdamW(model.parameters(),lr=3e-4,betas=(0.9,0.95),eps=1e-8)
+optimizer = raw_model.configure_optimizers(0.1, 3e-4, device_type)
+
+log_dir = "log124M_40B_1"
+os.makedirs(log_dir, exist_ok=True)
+log_file = os.path.join(log_dir, f"log.txt")
+with open(log_file, "w") as f: # open for writing to clear the file
+    pass
+
+for step in range(max_steps):
+    t0 = time.time()
+    last_step = (step == max_steps - 1)
+    last_5th_step = (step == max_steps - 5)
+    # once in a while we will evaluate the validation set 
+    if step % 100 == 0:
+        model.eval()
+        val_loader.reset()
+        with torch.no_grad():
+            val_loss_accum = 0.0
+            val_loss_steps = 20
+            for _ in range(val_loss_steps):
+                x, y = val_loader.next_batch()
+                x, y = x.to(device), y.to(device)
+                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):  
+                    logits, loss = model(x, y)
+                loss = loss / val_loss_steps
+                val_loss_accum += loss.detach()
+        if ddp:
+            dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
+        if master_process:
+            print(f"validation loss: {val_loss_accum.item():.4f}")
+            with open(log_file, "a") as f:
+                f.write(f"{step} val {val_loss_accum.item():.4f}\n")
+            if step > 0 and (step % 5000 == 0 or last_step or last_5th_step):
+                # optionally write model checkpoints
+                checkpoint_path = os.path.join(log_dir, f"model_{step:05d}.pt")
+                checkpoint = {
+                    'model': raw_model.state_dict(),
+                    'config': raw_model.config,
+                    'step': step,
+                    'val_loss': val_loss_accum.item()
+                }
+                # you might also want to add optimizer.state_dict() and
+                # rng seeds etc., if you wanted to more exactly resume training
+                torch.save(checkpoint, checkpoint_path)
+    
+    # once in a while evaluate hellaswag
+    if (step % 250 == 0 or last_step) and (not use_compile):
+        num_correct_norm = 0
+        num_total = 0
+        for i, example in enumerate(iterate_examples("val")):
+            # only process examples where i % ddp_world_size == ddp_rank
+            if i % ddp_world_size != ddp_rank:
+                continue
+            # render the example into tokens and labels
+            _, tokens, mask, label = render_example(example)
+            tokens = tokens.to(device)
+            mask = mask.to(device)
+            # get the logits
+            with torch.no_grad():
+                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                    logits, loss = model(tokens)
+                pred_norm = get_most_likely_row(tokens, mask, logits)
+            num_total += 1
+            num_correct_norm += int(pred_norm == label)
+        # reduce the stats across all processes
+        if ddp:
+            num_total = torch.tensor(num_total, dtype=torch.long, device=device)
+            num_correct_norm = torch.tensor(num_correct_norm, dtype=torch.long, device=device)
+            dist.all_reduce(num_total, op=dist.ReduceOp.SUM)
+            dist.all_reduce(num_correct_norm, op=dist.ReduceOp.SUM)
+            num_total = num_total.item()
+            num_correct_norm = num_correct_norm.item()
+        acc_norm = num_correct_norm / num_total
+        if master_process:
+            print(f"HellaSwag accuracy: {num_correct_norm}/{num_total}={acc_norm:.4f}")
+            with open(log_file, "a") as f:
+                f.write(f"{step} hella {acc_norm:.4f}\n")
+    
+    # once in a while we generate with the trained model 
+    if ((step > 0 and step % 250 == 0)):
+        model.eval()
+        num_return_sequences = 4
+        max_length = 32
+        tokens = enc.encode("Hello, I'm a language model,")
+        tokens = torch.tensor(tokens, dtype=torch.long)
+        tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1)
+        xgen = tokens.to(device)
+        sample_rng = torch.Generator(device=device)
+        sample_rng.manual_seed(42 + ddp_rank)
+        while xgen.size(1) < max_length:
+            # forward the model to get the logits
+            with torch.no_grad():
+                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                    logits, loss = model(xgen) # (B, T, vocab_size)
+                # take the logits at the last position
+                logits = logits[:, -1, :] # (B, vocab_size)
+                # get the probabilities
+                probs = F.softmax(logits, dim=-1)
+                # do top-k sampling of 50 (huggingface pipeline default)
+                # topk_probs here becomes (5, 50), topk_indices is (5, 50)
+                topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)
+                # select a token from the top-k probabilities
+                # note: multinomial does not demand the input to sum to 1
+                ix = torch.multinomial(topk_probs, 1, generator=sample_rng) # (B, 1)
+                # gather the corresponding indices
+                xcol = torch.gather(topk_indices, -1, ix) # (B, 1)
+                # append to the sequence
+                xgen = torch.cat((xgen, xcol), dim=1)
+        # print the generated text
+        for i in range(num_return_sequences):
+            tokens = xgen[i, :max_length].tolist()
+            decoded = enc.decode(tokens)
+            print(f"rank {ddp_rank} sample {i}: {decoded}")
+
+    model.train()
+    loss_accum = 0
+    optimizer.zero_grad()
+    for micro_step in range(grad_accum_steps):
+        x,y = loader.next_batch()
+        x,y = x.to(device),y.to(device)
+        with torch.autocast(device_type=device_type,dtype=torch.bfloat16):
+            logits,loss = model(x,y)
+        loss = loss/grad_accum_steps
+        loss_accum+=loss.detach()
+        if ddp:
+            model.require_backward_grad_sync = True if micro_step == grad_accum_steps - 1 else False
+        loss.backward()
+    if ddp:
+        dist.all_reduce(loss_accum,op=ReduceOp.AVG)
+    accum_norm = torch.nn.utils.clip_grad_norm_(model.parameters(),1.0)
+    lr = get_lr(step)
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
+    optimizer.step()
+    if device_type == "cuda":
+        torch.cuda.synchronize()
+    t1 = time.time()
+    t_diff = (t1 - t0)*1000
+    if master_process:
+        print(f"step {step} | LOSS : {loss_accum.item():.6f} | dt : {t_diff:4f} | t/s : {(B*T*grad_accum_steps*ddp_world_size)/(t_diff/1000):.4f} | norm : {accum_norm:.4f} | lr : {lr}")
+        with open(log_file, "a") as f:
+            f.write(f"{step} train {loss_accum.item():.6f}\n")
+if ddp:
+    destroy_process_group()
+# gpt = GPT.from_pretrained('gpt2')
+# gpt = GPT(GPTConfig)
+# for key,value in gpt.state_dict().items():
+#     print(f"Parameter : {key} | Tensor Size : {value.shape}")
+# pipeline = model_pipeline(gpt,gpt.config,'gpt2')
+# sequences = pipeline("Hello I'm Jarvis",max_length=50,num_return_sequences=5)
+# for seq in sequences:
+#     print(seq)
+#     print('-'*50)
